@@ -1,0 +1,221 @@
+#!/bin/bash
+
+set -e
+
+# Colors
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log() {
+    echo -e "${BLUE}$(date '+%H:%M:%S')${NC} - $*"
+}
+
+get_clean_namespaces() {
+    sudo ip netns list 2>/dev/null | awk '{print $1}' | grep -v "^("
+}
+
+nuke() {
+    log "🧹 CLEANING EVERYTHING"
+    sudo pkill -f "python3 -m http.server" 2>/dev/null || true
+    for ns in $(get_clean_namespaces); do
+        sudo ip netns delete "$ns" 2>/dev/null && log "   Deleted: $ns" || true
+    done
+    for br in $(sudo ip link show type bridge 2>/dev/null | grep -E '^[0-9]+: br-' | cut -d: -f2 | tr -d ' '); do
+        sudo ip link delete "$br" 2>/dev/null && log "   Deleted: $br" || true
+    done
+    log "✅ Clean complete"
+}
+
+create() {
+    local vpc=$1
+    local cidr=$2
+    log "🚀 Creating VPC: $vpc"
+    
+    sudo ip link add "br-$vpc" type bridge
+    sudo ip link set "br-$vpc" up
+    
+    # Bridge gets first IP in the /24 subnet
+    local bridge_base=$(echo "$cidr" | cut -d'/' -f1 | cut -d. -f1-3)
+    local bridge_ip="${bridge_base}.1"
+    sudo ip addr add "$bridge_ip/24" dev "br-$vpc"
+    
+    echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward > /dev/null
+    
+    log "✅ VPC created: br-$vpc ($bridge_ip/24)"
+}
+
+add() {
+    local vpc=$1
+    local subnet=$2
+    local cidr=$3
+    
+    log "🔧 Adding subnet: $subnet"
+    
+    local ns_name="ns-${vpc}-${subnet}"
+    local host_veth="vh-${vpc}-${subnet}"
+    local ns_veth="vn-${vpc}-${subnet}"
+    
+    sudo ip netns add "$ns_name"
+    sudo ip link add "$host_veth" type veth peer name "$ns_veth"
+    sudo ip link set "$ns_veth" netns "$ns_name"
+    sudo ip link set "$host_veth" up
+    sudo ip link set "$host_veth" master "br-$vpc"
+    
+    sudo ip netns exec "$ns_name" ip link set lo up
+    sudo ip netns exec "$ns_name" ip link set "$ns_veth" up
+    
+    # All namespaces get IPs in the same /24 subnet as bridge
+    local bridge_base=$(sudo ip addr show "br-$vpc" 2>/dev/null | grep "inet " | awk '{print $2}' | cut -d'/' -f1 | cut -d. -f1-3)
+    
+    # Assign sequential IPs starting from .10
+    local counter=10
+    for existing_ns in $(get_clean_namespaces | grep "ns-${vpc}-"); do
+        ((counter++))
+    done
+    
+    local namespace_ip="${bridge_base}.${counter}"
+    sudo ip netns exec "$ns_name" ip addr add "${namespace_ip}/24" dev "$ns_veth"
+    
+    log "✅ Subnet added: $ns_name ($namespace_ip/24)"
+}
+
+setup() {
+    local vpc=$1
+    log "🔧 Setting up VPC"
+    
+    # In same subnet, no routes needed - bridge handles forwarding automatically
+    log "✅ VPC setup complete (same subnet)"
+}
+
+test() {
+    local vpc=$1
+    log "🧪 Testing VPC: $vpc"
+    
+    local namespaces=($(get_clean_namespaces | grep "ns-${vpc}-"))
+    local success=true
+    
+    if [[ ${#namespaces[@]} -lt 2 ]]; then
+        log "❌ Need at least 2 namespaces for testing"
+        return 1
+    fi
+    
+    log "   Testing connectivity between ${#namespaces[@]} namespaces..."
+    
+    for i in "${!namespaces[@]}"; do
+        for j in "${!namespaces[@]}"; do
+            if [[ $i -ne $j ]]; then
+                local src_ns="${namespaces[$i]}"
+                local dst_ns="${namespaces[$j]}"
+                local dst_ip=$(sudo ip netns exec "$dst_ns" ip addr show 2>/dev/null | grep "inet " | grep -v "127.0.0.1" | head -1 | awk '{print $2}' | cut -d'/' -f1)
+                
+                echo -n "   $src_ns -> $dst_ns: "
+                if sudo ip netns exec "$src_ns" ping -c 2 -W 2 "$dst_ip" >/dev/null 2>&1; then
+                    echo -e "${GREEN}✅${NC}"
+                else
+                    echo -e "${RED}❌${NC}"
+                    success=false
+                fi
+            fi
+        done
+    done
+    
+    if $success; then
+        log "✅ All tests passed"
+    else
+        log "❌ Some tests failed"
+        return 1
+    fi
+}
+
+deploy() {
+    local vpc=$1
+    local subnet=$2
+    local port=${3:-8080}
+    
+    log "🚀 Deploying app to $subnet on port $port"
+    
+    local ns_name="ns-${vpc}-${subnet}"
+    local ns_ip=$(sudo ip netns exec "$ns_name" ip addr show 2>/dev/null | grep "inet " | grep -v "127.0.0.1" | head -1 | awk '{print $2}' | cut -d'/' -f1)
+    
+    if [[ -z "$ns_ip" ]]; then
+        log "❌ Could not find IP for namespace $ns_name"
+        return 1
+    fi
+    
+    # Kill any existing server
+    sudo pkill -f "http.server.*$port" 2>/dev/null || true
+    
+    # Start server in namespace
+    sudo ip netns exec "$ns_name" sh -c "cd /tmp && echo 'Hello from $subnet at $ns_ip' > index.html"
+    sudo ip netns exec "$ns_name" nohup python3 -m http.server $port > /tmp/http_${vpc}_${subnet}.log 2>&1 &
+    
+    sleep 2
+    log "✅ App deployed: http://$ns_ip:$port"
+}
+
+state() {
+    local vpc=$1
+    echo -e "\n📋 VPC STATE: $vpc"
+    echo "===================="
+    
+    if sudo ip link show "br-$vpc" >/dev/null 2>&1; then
+        echo -e "🔗 Bridge: br-$vpc"
+        sudo ip addr show "br-$vpc" | grep "inet " | sed 's/^/  📍 /'
+    else
+        echo -e "❌ No bridge found"
+        return
+    fi
+    
+    echo -e "\n📦 Namespaces:"
+    local found_ns=false
+    for ns in $(get_clean_namespaces | grep "ns-${vpc}-"); do
+        found_ns=true
+        local ip=$(sudo ip netns exec "$ns" ip addr show 2>/dev/null | grep "inet " | grep -v "127.0.0.1" | head -1 | awk '{print $2}' | cut -d'/' -f1)
+        echo -e "  🏷️ $ns"
+        echo -e "    📍 IP: $ip"
+        echo -e "    🛣️ Routes:"
+        sudo ip netns exec "$ns" ip route show 2>/dev/null | sed 's/^/      /' || echo "      (no routes)"
+        echo ""
+    done
+    
+    if ! $found_ns; then
+        echo "  ❌ No namespaces found"
+    fi
+}
+
+clean() {
+    local vpc=$1
+    log "🧹 Cleaning: $vpc"
+    
+    for ns in $(get_clean_namespaces | grep "ns-${vpc}-"); do
+        sudo ip netns delete "$ns" 2>/dev/null && log "   Deleted: $ns" || true
+    done
+    
+    sudo ip link delete "br-$vpc" 2>/dev/null && log "   Deleted: br-$vpc" || true
+    
+    log "✅ Clean complete"
+}
+
+case "${1:-}" in
+    nuke) nuke ;;
+    create) create "$2" "$3" ;;
+    add) add "$2" "$3" "$4" ;;
+    setup) setup "$2" ;;
+    test) test "$2" ;;
+    deploy) deploy "$2" "$3" "$4" ;;
+    state) state "$2" ;;
+    clean) clean "$2" ;;
+    *)
+        echo "Usage: $0 {nuke|create|add|setup|test|deploy|state|clean}"
+        echo ""
+        echo "Examples:"
+        echo "  sudo $0 create myvpc 10.0.0.0/16"
+        echo "  sudo $0 add myvpc web 10.0.1.0/24"
+        echo "  sudo $0 test myvpc"
+        echo "  sudo $0 deploy myvpc web 8080"
+        echo "  sudo $0 state myvpc"
+        exit 1
+        ;;
+esac

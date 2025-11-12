@@ -1,0 +1,30 @@
+# Temporary files
+*.tmp
+*.swp
+*.swo
+*~
+
+# Log files
+*.log
+nohup.out
+
+# Backup files
+*.bak
+*.old
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Runtime data
+/tmp/
+/var/tmp/
+
+# IDE files
+.vscode/
+.idea/
+*.code-workspace
+
+# Local configuration
+local.config
+.env
